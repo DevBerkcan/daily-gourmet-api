@@ -35,6 +35,7 @@ public class OrderReminderService(
     IOptions<OrderReminderOptions> options,
     IOptions<AppOptions> appOptions,
     IHostEnvironment environment,
+    MonitoringRecorder monitoring,
     ILogger<OrderReminderService> logger) : BackgroundService
 {
     protected override async Task ExecuteAsync(CancellationToken stoppingToken)
@@ -43,6 +44,7 @@ public class OrderReminderService(
         if (!enabled)
         {
             logger.LogInformation("OrderReminderService is disabled (set OrderReminders:Enabled=true to enable).");
+            monitoring.RecordReminderJobDisabled();
             return;
         }
 
@@ -57,10 +59,12 @@ public class OrderReminderService(
                 {
                     var sent = await RunOnceAsync(stoppingToken);
                     if (sent > 0) logger.LogInformation("Sent {Count} order deadline reminder(s).", sent);
+                    monitoring.RecordReminderRun(true, sent, null);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     logger.LogError(ex, "Order reminder run failed.");
+                    monitoring.RecordReminderRun(false, 0, ex.Message);
                 }
             } while (await timer.WaitForNextTickAsync(stoppingToken));
         }

@@ -1,12 +1,13 @@
 using System.Text.Json;
 using DailyGourmet.Api.Helpers;
 using DailyGourmet.Api.Models.DTOs;
+using DailyGourmet.Api.Services;
 
 namespace DailyGourmet.Api.Middleware;
 
 /// <summary>Centralized exception handling. Never leaks stack traces, SQL errors, or connection
 /// strings to the client — only a safe message is returned, full details go to the log.</summary>
-public class ExceptionMiddleware(RequestDelegate next, ILogger<ExceptionMiddleware> logger)
+public class ExceptionMiddleware(RequestDelegate next, ILogger<ExceptionMiddleware> logger, MonitoringRecorder monitoring)
 {
     public async Task InvokeAsync(HttpContext context)
     {
@@ -30,6 +31,9 @@ public class ExceptionMiddleware(RequestDelegate next, ILogger<ExceptionMiddlewa
                 logger.LogError(ex, "Unhandled exception on {Method} {Path}", context.Request.Method, context.Request.Path);
             else
                 logger.LogWarning("{ExceptionType} on {Method} {Path}: {Message}", ex.GetType().Name, context.Request.Method, context.Request.Path, ex.Message);
+            // Record the raw message for 5xx too — it's only shown on the super-admin page, never to
+            // the client, which still gets the generic text above.
+            monitoring.RecordRequestError(statusCode, context.Request.Method, context.Request.Path, ex.GetType().Name, ex.Message);
 
             context.Response.ContentType = "application/json";
             context.Response.StatusCode = statusCode;

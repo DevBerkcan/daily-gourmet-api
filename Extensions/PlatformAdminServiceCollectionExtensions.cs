@@ -7,6 +7,7 @@ public static class PlatformAdminServiceCollectionExtensions
     public static IServiceCollection AddPlatformAdminModule(this IServiceCollection services)
     {
         services.AddScoped<SuperAdminHandler>();
+        services.AddScoped<MonitoringHandler>();
         services.AddScoped<TenantHandler>();
         services.AddScoped<UserManagementHandler>();
         services.AddScoped<LocationHandler>();

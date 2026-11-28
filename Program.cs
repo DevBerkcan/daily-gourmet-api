@@ -82,6 +82,7 @@ builder.Services.AddCors(options =>
 });
 
 // ---- Services ----
+builder.Services.AddSingleton<MonitoringRecorder>();
 builder.Services.AddScoped<IEmailService, EmailService>();
 builder.Services.AddScoped<IPdfService, PdfService>();
 builder.Services.AddScoped<IFileStorageService, LocalFileStorageService>();

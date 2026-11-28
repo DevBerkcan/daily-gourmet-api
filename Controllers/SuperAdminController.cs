@@ -14,8 +14,14 @@ namespace DailyGourmet.Api.Controllers;
 [ApiController]
 [Route("api/super-admin")]
 [Authorize(Roles = "SUPER_ADMIN")]
-public class SuperAdminController(SuperAdminHandler handler, AuditLogHandler auditLogHandler, TenantHandler tenantHandler, FacilityHandler facilityHandler) : ControllerBase
+public class SuperAdminController(SuperAdminHandler handler, AuditLogHandler auditLogHandler, TenantHandler tenantHandler, FacilityHandler facilityHandler, MonitoringHandler monitoringHandler) : ControllerBase
 {
+    /// <summary>Monitoring: Touren (für <paramref name="date"/>, Standard heute), Bestellstatus
+    /// aktuelle/nächste KW, Login-Aktivität und Systemzustand — die Seite pollt alle 60 s.</summary>
+    [HttpGet("monitoring")]
+    public async Task<ActionResult<ApiResponse<MonitoringDto>>> Monitoring([FromQuery] DateOnly? date, CancellationToken ct) =>
+        Ok(ApiResponse<MonitoringDto>.Ok(await monitoringHandler.GetAsync(date, ct)));
+
     [HttpGet("audit-logs")]
     public async Task<ActionResult<ApiResponse<PagedResult<GlobalAuditLogDto>>>> AuditLogs(
         [FromQuery] Guid? tenantId, [FromQuery] int page = 1, [FromQuery] int pageSize = 25, CancellationToken ct = default) =>

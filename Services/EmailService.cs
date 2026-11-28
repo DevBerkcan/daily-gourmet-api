@@ -6,7 +6,7 @@ using MimeKit;
 
 namespace DailyGourmet.Api.Services;
 
-public class EmailService(IOptions<SmtpOptions> options, ILogger<EmailService> logger) : IEmailService
+public class EmailService(IOptions<SmtpOptions> options, ILogger<EmailService> logger, MonitoringRecorder monitoring) : IEmailService
 {
     private readonly SmtpOptions _options = options.Value;
 
@@ -15,6 +15,7 @@ public class EmailService(IOptions<SmtpOptions> options, ILogger<EmailService> l
         if (string.IsNullOrWhiteSpace(_options.Host))
         {
             logger.LogWarning("SMTP is not configured — skipping email to {ToEmail} ({Subject})", toEmail, subject);
+            monitoring.RecordEmailSkipped();
             return;
         }
 
@@ -32,11 +33,13 @@ public class EmailService(IOptions<SmtpOptions> options, ILogger<EmailService> l
                 await client.AuthenticateAsync(_options.Username, _options.Password);
             await client.SendAsync(message);
             await client.DisconnectAsync(true);
+            monitoring.RecordEmailSent();
         }
         catch (Exception ex)
         {
             // Never let email delivery failures break the caller's transaction.
             logger.LogError(ex, "Failed to send email to {ToEmail} ({Subject})", toEmail, subject);
+            monitoring.RecordEmailFailed(toEmail, subject, ex.Message);
         }
     }
 }
