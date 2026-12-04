@@ -14,6 +14,12 @@ namespace DailyGourmet.Api.Handlers;
 
 public class RecipeHandler(DailyGourmetDbContext db, ITenantContext tenantContext, IPdfService pdfService, IngredientHandler ingredientHandler)
 {
+    /// <summary>Only real http(s) URLs are kept. The old upload field stored temporary blob: URLs,
+    /// which only ever worked in the uploader's own browser tab.</summary>
+    private static string? PublicImageUrl(string? url) =>
+        !string.IsNullOrWhiteSpace(url) && (url.StartsWith("https://", StringComparison.OrdinalIgnoreCase) || url.StartsWith("http://", StringComparison.OrdinalIgnoreCase))
+            ? url.Trim() : null;
+
     // AsSplitQuery(): this graph has many sibling/nested one-to-many Includes (PrepSteps,
     // Ingredients→Allergens, Ingredients→Additives, Ingredients→SupplierPrices, AllergenOverrides,
     // AdditiveOverrides, NutritionClaims, TargetGroups). As a single query, EF joins all of them
@@ -75,7 +81,7 @@ public class RecipeHandler(DailyGourmetDbContext db, ITenantContext tenantContex
             LactoseFree = dto.LactoseFree,
             DgeCertified = dto.DgeCertified,
             ProductionNotes = dto.ProductionNotes,
-            ImageUrl = dto.ImageUrl,
+            ImageUrl = PublicImageUrl(dto.ImageUrl),
             CoreTemperatureC = dto.CoreTemperatureC,
             StorageNote = dto.StorageNote,
             ShelfLifeAfterPrep = dto.ShelfLifeAfterPrep,
@@ -111,7 +117,7 @@ public class RecipeHandler(DailyGourmetDbContext db, ITenantContext tenantContex
         recipe.LactoseFree = dto.LactoseFree;
         recipe.DgeCertified = dto.DgeCertified;
         recipe.ProductionNotes = dto.ProductionNotes;
-        recipe.ImageUrl = dto.ImageUrl;
+        recipe.ImageUrl = PublicImageUrl(dto.ImageUrl);
         recipe.CoreTemperatureC = dto.CoreTemperatureC;
         recipe.StorageNote = dto.StorageNote;
         recipe.ShelfLifeAfterPrep = dto.ShelfLifeAfterPrep;
@@ -745,7 +751,7 @@ public class RecipeHandler(DailyGourmetDbContext db, ITenantContext tenantContex
                 }
                 : null,
             ProductionNotes = r.ProductionNotes,
-            ImageUrl = r.ImageUrl,
+            ImageUrl = PublicImageUrl(r.ImageUrl),
             CoreTemperatureC = r.CoreTemperatureC,
             StorageNote = r.StorageNote,
             ShelfLifeAfterPrep = r.ShelfLifeAfterPrep,

@@ -74,6 +74,9 @@ public class OrderHandler(DailyGourmetDbContext db, ITenantContext tenantContext
             await EnsureEverySlotDecidedAsync(facilityId, dto.MealPlanId, dto.Items, ct);
 
         var removedItemIds = new List<Guid>();
+        // Snapshot before applying, for the "changed after submit" notification and the production
+        // plan refresh (dates that lost or gained items both need recomputing).
+        var before = order?.Items.ToDictionary(i => (i.Date, i.RecipeId), i => i.Portions) ?? [];
         if (order is null)
         {
             order = new Order
@@ -85,7 +88,9 @@ public class OrderHandler(DailyGourmetDbContext db, ITenantContext tenantContext
         }
         else
         {
-            if (order.Status is OrderStatus.LOCKED or OrderStatus.CANCELLED)
+            // Tenant staff may always correct an order (also a locked one, which is audit-logged);
+            // facilities can't touch locked orders.
+            if (order.Status == OrderStatus.CANCELLED || (order.Status == OrderStatus.LOCKED && isFacilityCaller))
                 throw new ConflictException("Bestellung kann in diesem Status nicht mehr geändert werden.");
             order.DeadlineAtUtc = deadline;
             order.UpdatedAt = DateTime.UtcNow;
@@ -125,11 +130,72 @@ public class OrderHandler(DailyGourmetDbContext db, ITenantContext tenantContext
             if (dto.Submit) order.SubmittedAt = DateTime.UtcNow;
         }
 
+        var changes = DiffPortions(before, dto.Items);
+        if (wasAlreadySubmitted && changes.Count > 0)
+        {
+            if (isFacilityCaller)
+            {
+                order.ChangedAfterSubmitAt = DateTime.UtcNow;
+                await AddChangedNotificationAsync(order, facilityId, changes, ct);
+            }
+            else
+            {
+                // The kitchen made the change itself, so there's nothing left to review.
+                order.ChangedAfterSubmitAt = null;
+                db.AuditLogs.Add(new AuditLog
+                {
+                    Id = Guid.NewGuid(), TenantId = tenantContext.TenantId, UserId = tenantContext.UserId,
+                    Action = "Bestellung durch Küche geändert", Entity = "Order", EntityId = order.Id.ToString(),
+                    Reason = FormatChanges(changes, await RecipeNamesAsync(changes, ct)), CreatedAtUtc = DateTime.UtcNow,
+                });
+            }
+        }
+
         await RouteStopItemSync.SyncAsync(db, order, removedItemIds, ct);
         await db.SaveChangesAsync(ct);
         if (dto.Submit && !wasAlreadySubmitted)
             await NotifyTenantAdminsOfNewOrderAsync(order.TenantId, facilityId, dto.Items.Sum(i => i.Portions), order.DeadlineAtUtc, ct);
+        if (ProductionPlanSync.CountedStatuses.Contains(order.Status) && changes.Count > 0)
+            await ProductionPlanSync.RefreshAsync(db, facilityId, changes.Select(c => c.Date), ct);
         return await GetByIdAsync(order.Id, ct);
+    }
+
+    private record PortionChange(DateOnly Date, Guid RecipeId, int Before, int After);
+
+    private static List<PortionChange> DiffPortions(Dictionary<(DateOnly, Guid), int> before, List<SaveOrderItemDto> items)
+    {
+        var after = items.ToDictionary(i => (i.Date, i.RecipeId), i => i.Portions);
+        return before.Keys.Union(after.Keys)
+            .Select(k => new PortionChange(k.Item1, k.Item2, before.GetValueOrDefault(k), after.GetValueOrDefault(k)))
+            .Where(c => c.Before != c.After)
+            .OrderBy(c => c.Date)
+            .ToList();
+    }
+
+    private async Task<Dictionary<Guid, string>> RecipeNamesAsync(List<PortionChange> changes, CancellationToken ct)
+    {
+        var ids = changes.Select(c => c.RecipeId).Distinct().ToList();
+        return await db.Recipes.Where(r => ids.Contains(r.Id)).ToDictionaryAsync(r => r.Id, r => r.Name, ct);
+    }
+
+    private static string FormatChanges(List<PortionChange> changes, Dictionary<Guid, string> names) =>
+        string.Join("; ", changes.Select(c => $"{c.Date:dd.MM.} {names.GetValueOrDefault(c.RecipeId, "Gericht")}: {c.Before} → {c.After}"));
+
+    /// <summary>Dashboard notification (broadcast to the tenant's admins) when a facility changes an
+    /// order it had already submitted. In-app only, by product decision — no email.</summary>
+    private async Task AddChangedNotificationAsync(Order order, Guid facilityId, List<PortionChange> changes, CancellationToken ct)
+    {
+        var facilityName = await db.Facilities.Where(f => f.Id == facilityId).Select(f => f.Name).FirstOrDefaultAsync(ct) ?? "Eine Einrichtung";
+        var week = await db.MealPlans.Where(m => m.Id == order.MealPlanId).Select(m => new { m.CalendarWeek, m.Year }).FirstOrDefaultAsync(ct);
+        var diff = changes.Sum(c => c.After - c.Before);
+        var text = FormatChanges(changes, await RecipeNamesAsync(changes, ct));
+        if (text.Length > 900) text = text[..900] + " …";
+        db.Notifications.Add(new Notification
+        {
+            Id = Guid.NewGuid(), TenantId = order.TenantId, RecipientUserId = null,
+            Title = $"{facilityName} hat die Bestellung KW {week?.CalendarWeek}/{week?.Year} geändert ({(diff >= 0 ? "+" : "")}{diff} Portionen)",
+            Text = text, IsRead = false, CreatedAt = DateTime.UtcNow,
+        });
     }
 
     public async Task<OrderDto> SubmitAsync(Guid id, CancellationToken ct = default)
@@ -149,11 +215,16 @@ public class OrderHandler(DailyGourmetDbContext db, ITenantContext tenantContext
 
     public async Task<OrderDto> ConfirmAsync(Guid id, CancellationToken ct = default)
     {
-        var order = await db.Orders.Include(o => o.Facility).Include(o => o.MealPlan).FirstOrDefaultAsync(o => o.Id == id, ct) ?? throw new NotFoundException(nameof(Order), id);
-        if (order.Status != OrderStatus.SUBMITTED) throw new ConflictException("Nur abgesendete Bestellungen können bestätigt werden.");
-        order.Status = OrderStatus.CONFIRMED;
+        var order = await db.Orders.Include(o => o.Facility).Include(o => o.MealPlan).Include(o => o.Items).FirstOrDefaultAsync(o => o.Id == id, ct) ?? throw new NotFoundException(nameof(Order), id);
+        // Confirming also acknowledges a facility's later change on an already confirmed order.
+        var acknowledgesChange = (order.Status is OrderStatus.CONFIRMED or OrderStatus.LOCKED) && order.ChangedAfterSubmitAt is not null;
+        if (order.Status != OrderStatus.SUBMITTED && !acknowledgesChange)
+            throw new ConflictException("Nur abgesendete Bestellungen können bestätigt werden.");
+        if (order.Status == OrderStatus.SUBMITTED) order.Status = OrderStatus.CONFIRMED;
+        order.ChangedAfterSubmitAt = null;
         order.UpdatedAt = DateTime.UtcNow;
         await db.SaveChangesAsync(ct);
+        await ProductionPlanSync.RefreshAsync(db, order.FacilityId, order.Items.Select(i => i.Date), ct);
 
         if (!string.IsNullOrWhiteSpace(order.Facility.Email))
         {
@@ -349,6 +420,8 @@ public class OrderHandler(DailyGourmetDbContext db, ITenantContext tenantContext
         // Reduction must reach the driver's loading list, which is a snapshot from route creation.
         await RouteStopItemSync.SyncAsync(db, order, [], ct);
         await db.SaveChangesAsync(ct);
+        if (ProductionPlanSync.CountedStatuses.Contains(order.Status))
+            await ProductionPlanSync.RefreshAsync(db, order.FacilityId, changes.Select(c => c.Item.Date), ct);
 
         await NotifyKitchenOfReductionAsync(order, settings, changes, tz, ct);
         return await GetByIdAsync(id, ct);
@@ -420,6 +493,7 @@ public class OrderHandler(DailyGourmetDbContext db, ITenantContext tenantContext
         Year = o.MealPlan?.Year ?? 0,
         Status = o.Status.ToString(),
         SubmittedAt = o.SubmittedAt,
+        ChangedAfterSubmitAt = o.ChangedAfterSubmitAt,
         DeadlineAtUtc = o.DeadlineAtUtc,
         SameDayAdjustmentEnabled = o.Facility?.SameDayAdjustmentEnabled ?? false,
         SameDayAdjustmentDeadlineTime = o.Facility?.SameDayAdjustmentDeadlineTime ?? defaultSameDayCutoff,

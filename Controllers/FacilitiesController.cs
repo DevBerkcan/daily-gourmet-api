@@ -48,6 +48,12 @@ public class FacilitiesController(FacilityHandler handler, FacilityClosureHandle
         return Ok(ApiResponse<FacilityDto>.Ok(result));
     }
 
+    /// <summary>(Re)sends the facility's FACILITY_ADMIN invite and returns the link to share manually.</summary>
+    [HttpPost("{id:guid}/invite")]
+    [Authorize(Roles = "TENANT_OWNER,TENANT_ADMIN")]
+    public async Task<ActionResult<ApiResponse<FacilityDto>>> SendInvite(Guid id, CancellationToken ct) =>
+        Ok(ApiResponse<FacilityDto>.Ok(await handler.SendAdminInviteAsync(id, ct)));
+
     [HttpGet("{id:guid}/delete-impact")]
     [Authorize(Roles = "TENANT_OWNER,TENANT_ADMIN")]
     public async Task<ActionResult<ApiResponse<FacilityDeleteImpactDto>>> DeleteImpact(Guid id, CancellationToken ct) =>

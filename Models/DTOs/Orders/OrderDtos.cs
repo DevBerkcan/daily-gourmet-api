@@ -26,6 +26,8 @@ public class OrderDto
     public int Year { get; set; }
     public string Status { get; set; } = string.Empty;
     public DateTime? SubmittedAt { get; set; }
+    /// <summary>Facility changed the order after submitting; cleared when the kitchen confirms/edits.</summary>
+    public DateTime? ChangedAfterSubmitAt { get; set; }
     public DateTime DeadlineAtUtc { get; set; }
     /// <summary>Whether the facility has a same-day reduction agreement (Facility.SameDayAdjustmentEnabled).</summary>
     public bool SameDayAdjustmentEnabled { get; set; }

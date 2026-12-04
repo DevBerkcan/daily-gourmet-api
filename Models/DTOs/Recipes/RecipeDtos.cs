@@ -109,6 +109,9 @@ public class SaveRecipeDto
     public bool DgeCertified { get; set; }
     public bool Active { get; set; } = true;
     public string? ProductionNotes { get; set; }
+    /// <summary>Public http(s) URL (from POST api/recipes/image). Anything else — e.g. a temporary
+    /// blob: URL saved by the old upload field — is dropped by RecipeHandler.</summary>
+    [MaxLength(500)]
     public string? ImageUrl { get; set; }
     public decimal? CoreTemperatureC { get; set; }
     public string? StorageNote { get; set; }
@@ -211,4 +214,9 @@ public class RecipeImportResultDto
     public int IngredientsNutritionFromRecipeMatch { get; set; }
     public int AllergensFromListApplied { get; set; }
     public List<RecipeImportWarningDto> Warnings { get; set; } = [];
+}
+
+public class RecipeImageUploadDto
+{
+    public string Url { get; set; } = string.Empty;
 }

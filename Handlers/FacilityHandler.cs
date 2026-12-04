@@ -42,6 +42,18 @@ public class FacilityHandler(
             .Select(f => ToDto(f))
             .ToListAsync(ct);
 
+        var ids = items.Select(i => i.Id).ToList();
+        var logins = await db.Users.IgnoreQueryFilters()
+            .Where(u => u.FacilityId != null && ids.Contains(u.FacilityId.Value) && u.Role == Role.FACILITY_ADMIN && u.Status != UserStatus.DEAKTIVIERT)
+            .Select(u => new { FacilityId = u.FacilityId!.Value, u.Status })
+            .ToListAsync(ct);
+        foreach (var item in items)
+        {
+            var statuses = logins.Where(l => l.FacilityId == item.Id).Select(l => l.Status).ToList();
+            item.AdminLoginStatus = statuses.Count == 0 ? null
+                : statuses.Contains(UserStatus.AKTIV) ? nameof(UserStatus.AKTIV) : nameof(UserStatus.EINGELADEN);
+        }
+
         return new PagedResult<FacilityDto> { Items = items, Total = total, Page = page, PageSize = pageSize };
     }
 
@@ -59,8 +71,8 @@ public class FacilityHandler(
         if (await locations.GetByIdAsync(dto.LocationId, ct) is null)
             throw new ValidationException("Der ausgewählte Standort existiert nicht.");
 
-        var email = dto.Email.Trim();
-        var autoInviteEnabled = await featureFlags.IsEnabledAsync(tenantId, "facility-auto-invite", ct);
+        var email = NormalizeEmail(dto.Email);
+        var autoInviteEnabled = email.Length > 0 && await featureFlags.IsEnabledAsync(tenantId, "facility-auto-invite", ct);
 
         var settings = await tenantSettings.GetAsync(tenantId, ct);
         var prefix = settings?.FacilityNumberPrefix ?? "DG-1";
@@ -74,9 +86,9 @@ public class FacilityHandler(
             Name = dto.Name.Trim(),
             CustomerNumber = customerNumber,
             Address = dto.Address.Trim(),
-            ContactPerson = dto.ContactPerson.Trim(),
+            ContactPerson = dto.ContactPerson?.Trim() ?? string.Empty,
             Email = email,
-            Phone = dto.Phone.Trim(),
+            Phone = dto.Phone?.Trim() ?? string.Empty,
             ActiveWeekdays = dto.ActiveWeekdays,
             DeliveryWindowStart = dto.DeliveryWindowStart,
             DeliveryWindowEnd = dto.DeliveryWindowEnd,
@@ -103,7 +115,7 @@ public class FacilityHandler(
         if (autoInviteEnabled)
         {
             var username = await UserInvitationHelper.GenerateUniqueUsernameAsync(db, email, ct);
-            invitedAdmin = UserInvitationHelper.BuildInvitedUser(tenantId, facility.Id, dto.ContactPerson.Trim(), username, email, Role.FACILITY_ADMIN);
+            invitedAdmin = UserInvitationHelper.BuildInvitedUser(tenantId, facility.Id, AdminDisplayName(facility), username, email, Role.FACILITY_ADMIN);
             db.Users.Add(invitedAdmin);
             await db.SaveChangesAsync(ct);
         }
@@ -113,14 +125,87 @@ public class FacilityHandler(
         var result = ToDto(facility);
 
         if (invitedAdmin is not null)
+            await SendInviteAndFillResultAsync(invitedAdmin, result);
+        result.AdminLoginStatus = invitedAdmin?.Status.ToString();
+
+        return result;
+    }
+
+    /// <summary>Empty/whitespace → "" (the column stays NOT NULL; most imported facilities have no
+    /// contact data). A non-empty value must be a valid address because it becomes a login invite.</summary>
+    private static string NormalizeEmail(string? raw)
+    {
+        var email = raw?.Trim() ?? string.Empty;
+        if (email.Length > 0 && !new System.ComponentModel.DataAnnotations.EmailAddressAttribute().IsValid(email))
+            throw new ValidationException("Bitte eine gültige E-Mail-Adresse eingeben oder das Feld leer lassen.");
+        return email;
+    }
+
+    private static string AdminDisplayName(Facility facility) =>
+        string.IsNullOrWhiteSpace(facility.ContactPerson) ? facility.Name : facility.ContactPerson;
+
+    private async Task SendInviteAndFillResultAsync(User invitedAdmin, FacilityDto result)
+    {
+        await SendFacilityInviteEmailAsync(invitedAdmin);
+        result.AdminInvited = true;
+        result.AdminUsername = invitedAdmin.Username;
+        result.AdminInviteLink = UserInvitationHelper.BuildAcceptInviteUrl(appOptions.Value.PublicBaseUrl, invitedAdmin.InvitationToken!);
+    }
+
+    private Task<User?> FindFacilityAdminAsync(Guid facilityId, CancellationToken ct) =>
+        db.Users.IgnoreQueryFilters()
+            .Where(u => u.FacilityId == facilityId && u.Role == Role.FACILITY_ADMIN && u.Status != UserStatus.DEAKTIVIERT)
+            .OrderBy(u => u.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+
+    /// <summary>Creates the facility's FACILITY_ADMIN invite if none exists yet, or re-issues the
+    /// token (with the facility's current email) for one that hasn't accepted yet. Returns null when
+    /// nothing was sent: no email, or the login is already active.</summary>
+    private async Task<User?> IssueFacilityAdminInviteAsync(Facility facility, bool force, CancellationToken ct)
+    {
+        if (string.IsNullOrWhiteSpace(facility.Email)) return null;
+
+        var admin = await FindFacilityAdminAsync(facility.Id, ct);
+        if (admin is null)
         {
-            var username = invitedAdmin.Username;
-            await SendFacilityInviteEmailAsync(invitedAdmin);
-            result.AdminInvited = true;
-            result.AdminUsername = username;
-            result.AdminInviteLink = UserInvitationHelper.BuildAcceptInviteUrl(appOptions.Value.PublicBaseUrl, invitedAdmin.InvitationToken!);
+            var username = await UserInvitationHelper.GenerateUniqueUsernameAsync(db, facility.Email, ct);
+            admin = UserInvitationHelper.BuildInvitedUser(facility.TenantId, facility.Id, AdminDisplayName(facility), username, facility.Email, Role.FACILITY_ADMIN);
+            db.Users.Add(admin);
+            await db.SaveChangesAsync(ct);
+            return admin;
         }
 
+        if (admin.Status != UserStatus.EINGELADEN) return null;
+        var emailChanged = !string.Equals(admin.Email, facility.Email, StringComparison.OrdinalIgnoreCase);
+        if (!force && !emailChanged) return null;
+
+        admin.Email = facility.Email;
+        admin.InvitationToken = Guid.NewGuid().ToString("N");
+        admin.InvitationExpiresAt = DateTime.UtcNow.AddHours(72);
+        admin.UpdatedAt = DateTime.UtcNow;
+        await db.SaveChangesAsync(ct);
+        return admin;
+    }
+
+    /// <summary>Explicit "Einladung senden" from the facility list: (re)sends the invite to the
+    /// facility's email and returns the link to share manually. Not gated by facility-auto-invite,
+    /// since an admin clicking the button is an explicit decision.</summary>
+    public async Task<FacilityDto> SendAdminInviteAsync(Guid id, CancellationToken ct = default)
+    {
+        var facility = await facilities.Query().Include(f => f.Location).FirstOrDefaultAsync(f => f.Id == id, ct)
+            ?? throw new NotFoundException(nameof(Facility), id);
+        if (string.IsNullOrWhiteSpace(facility.Email))
+            throw new ValidationException("Für diese Einrichtung ist keine E-Mail-Adresse hinterlegt.");
+
+        var existing = await FindFacilityAdminAsync(facility.Id, ct);
+        if (existing is { Status: UserStatus.AKTIV })
+            throw new ConflictException($"Die Einrichtung hat bereits einen aktiven Zugang (Benutzername „{existing.Username}“). Ein neues Passwort kann über die Benutzerverwaltung zurückgesetzt werden.");
+
+        var admin = await IssueFacilityAdminInviteAsync(facility, force: true, ct)
+            ?? throw new ConflictException("Einladung konnte nicht erstellt werden.");
+        var result = ToDto(facility);
+        await SendInviteAndFillResultAsync(admin, result);
+        result.AdminLoginStatus = admin.Status.ToString();
         return result;
     }
 
@@ -171,9 +256,9 @@ public class FacilityHandler(
         facility.LocationId = dto.LocationId;
         facility.Name = dto.Name.Trim();
         facility.Address = dto.Address.Trim();
-        facility.ContactPerson = dto.ContactPerson.Trim();
-        facility.Email = dto.Email.Trim();
-        facility.Phone = dto.Phone.Trim();
+        facility.ContactPerson = dto.ContactPerson?.Trim() ?? string.Empty;
+        facility.Email = NormalizeEmail(dto.Email);
+        facility.Phone = dto.Phone?.Trim() ?? string.Empty;
         facility.ActiveWeekdays = dto.ActiveWeekdays;
         facility.DeliveryWindowStart = dto.DeliveryWindowStart;
         facility.DeliveryWindowEnd = dto.DeliveryWindowEnd;
@@ -189,7 +274,17 @@ public class FacilityHandler(
         await facilities.SaveChangesAsync(ct);
 
         facility.Location = (await locations.GetByIdAsync(dto.LocationId, ct))!;
-        return ToDto(facility);
+        var result = ToDto(facility);
+
+        // Saving an email invites the facility (first time, or new address while the invite is
+        // still pending) — same flag as on create.
+        if (facility.Email.Length > 0 && await featureFlags.IsEnabledAsync(facility.TenantId, "facility-auto-invite", ct))
+        {
+            var invited = await IssueFacilityAdminInviteAsync(facility, force: false, ct);
+            if (invited is not null) await SendInviteAndFillResultAsync(invited, result);
+        }
+        result.AdminLoginStatus = (await FindFacilityAdminAsync(facility.Id, ct))?.Status.ToString();
+        return result;
     }
 
     /// <summary>Portal-Selbstbedienung: Einrichtung pflegt ihre eigenen Kontaktdaten — Preise, Tour,
@@ -200,9 +295,9 @@ public class FacilityHandler(
             ?? throw new NotFoundException(nameof(Facility), id);
 
         facility.Address = dto.Address.Trim();
-        facility.ContactPerson = dto.ContactPerson.Trim();
-        facility.Email = dto.Email.Trim();
-        facility.Phone = dto.Phone.Trim();
+        facility.ContactPerson = dto.ContactPerson?.Trim() ?? string.Empty;
+        facility.Email = NormalizeEmail(dto.Email);
+        facility.Phone = dto.Phone?.Trim() ?? string.Empty;
 
         facilities.Update(facility);
         await facilities.SaveChangesAsync(ct);

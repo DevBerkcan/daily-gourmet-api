@@ -40,7 +40,8 @@ public class ProductionPlanPrintHandler(DailyGourmetDbContext db, IPdfService pd
 
         var orderItems = await db.OrderItems
             .Include(oi => oi.Order)
-            .Where(oi => oi.Date == date && oi.Order.MealPlanId == mealPlanId && facilityIds.Contains(oi.Order.FacilityId))
+            .Where(oi => oi.Date == date && oi.Order.MealPlanId == mealPlanId && facilityIds.Contains(oi.Order.FacilityId)
+                && ProductionPlanSync.CountedStatuses.Contains(oi.Order.Status))
             .ToListAsync(ct);
 
         var presentLines = LineOrder.Where(l => day.Items.Any(i => i.DietLine == l)).ToList();

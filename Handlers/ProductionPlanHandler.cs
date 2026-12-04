@@ -11,8 +11,6 @@ namespace DailyGourmet.Api.Handlers;
 
 public class ProductionPlanHandler(DailyGourmetDbContext db, ITenantContext tenantContext)
 {
-    private static readonly OrderStatus[] BindingStatuses = [OrderStatus.SUBMITTED, OrderStatus.CONFIRMED, OrderStatus.LOCKED];
-
     private static IQueryable<ProductionPlan> FullQuery(DailyGourmetDbContext db) => db.ProductionPlans
         .Include(p => p.Location).Include(p => p.Items).ThenInclude(i => i.Recipe);
 
@@ -93,17 +91,7 @@ public class ProductionPlanHandler(DailyGourmetDbContext db, ITenantContext tena
     public async Task<ProductionPlanDto> RefreshAsync(Guid planId, CancellationToken ct = default)
     {
         var plan = await db.ProductionPlans.Include(p => p.Items).FirstOrDefaultAsync(p => p.Id == planId, ct) ?? throw new NotFoundException(nameof(ProductionPlan), planId);
-        var quantities = await AggregateOrderedQuantitiesAsync(plan.Date, plan.LocationId, ct);
-
-        foreach (var item in plan.Items)
-        {
-            item.OrderedQuantity = quantities.TryGetValue(item.RecipeId, out var qty) ? qty : 0;
-            item.UpdatedAt = DateTime.UtcNow;
-        }
-        foreach (var (recipeId, quantity) in quantities)
-            if (!plan.Items.Any(i => i.RecipeId == recipeId))
-                db.ProductionPlanItems.Add(new ProductionPlanItem { Id = Guid.NewGuid(), ProductionPlanId = plan.Id, RecipeId = recipeId, OrderedQuantity = quantity, Status = ProductionItemStatus.PLANNED, WorkStatus = WorkStatus.OFFEN, CreatedAt = DateTime.UtcNow });
-
+        ProductionPlanSync.Apply(db, plan, await AggregateOrderedQuantitiesAsync(plan.Date, plan.LocationId, ct));
         await db.SaveChangesAsync(ct);
         return await GetByIdInternalAsync(planId, ct);
     }
@@ -146,15 +134,8 @@ public class ProductionPlanHandler(DailyGourmetDbContext db, ITenantContext tena
         }).OrderBy(r => r.StorageLocationName).ThenBy(r => r.IngredientName).ToList();
     }
 
-    private async Task<Dictionary<Guid, int>> AggregateOrderedQuantitiesAsync(DateOnly date, Guid locationId, CancellationToken ct)
-    {
-        var rows = await db.OrderItems
-            .Where(oi => oi.Date == date && BindingStatuses.Contains(oi.Order.Status) && oi.Order.Facility.LocationId == locationId)
-            .GroupBy(oi => oi.RecipeId)
-            .Select(g => new { RecipeId = g.Key, Total = g.Sum(x => x.Portions) })
-            .ToListAsync(ct);
-        return rows.ToDictionary(r => r.RecipeId, r => r.Total);
-    }
+    private Task<Dictionary<Guid, int>> AggregateOrderedQuantitiesAsync(DateOnly date, Guid locationId, CancellationToken ct) =>
+        ProductionPlanSync.AggregateAsync(db, date, locationId, ct);
 
     private async Task<ProductionPlanDto> GetByIdInternalAsync(Guid id, CancellationToken ct) =>
         ToDto(await FullQuery(db).FirstOrDefaultAsync(p => p.Id == id, ct) ?? throw new NotFoundException(nameof(ProductionPlan), id));

@@ -25,12 +25,13 @@ public static class OrderDeadline
         activeWeekdays.Contains(Abbreviation[date.DayOfWeek]) && !IsClosed(date, closures);
 
     /// <summary>Order deadline (UTC) for an order whose earliest delivery date is
-    /// <paramref name="earliestDate"/>: facility override → tenant default → 1 day / 09:00, in the
-    /// tenant's local time, optionally skipping back over weekends.</summary>
+    /// <paramref name="earliestDate"/>: offsetDays before the delivery (default 1 = 24h), at the
+    /// facility's delivery time. Time: facility override → start of its delivery window → tenant
+    /// default (09:00). In the tenant's local time, optionally skipping back over weekends.</summary>
     public static DateTime Compute(Facility facility, TenantSettings? settings, TimeZoneInfo tz, DateOnly earliestDate)
     {
         var offsetDays = facility.OrderDeadlineOffsetDays ?? settings?.DefaultOrderDeadlineOffsetDays ?? 1;
-        var deadlineTime = facility.OrderDeadlineTime ?? settings?.DefaultOrderDeadlineTime ?? new TimeSpan(9, 0, 0);
+        var deadlineTime = facility.OrderDeadlineTime ?? facility.DeliveryWindowStart ?? settings?.DefaultOrderDeadlineTime ?? new TimeSpan(9, 0, 0);
         var excludeWeekends = settings?.ExcludeWeekendsFromDeadline ?? true;
 
         var deadlineDate = earliestDate.AddDays(-offsetDays);

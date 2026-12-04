@@ -1,4 +1,6 @@
 using DailyGourmet.Api.Handlers;
+using DailyGourmet.Api.Helpers;
+using DailyGourmet.Api.Services;
 using DailyGourmet.Api.Models.DTOs;
 using DailyGourmet.Api.Models.DTOs.Recipes;
 using DailyGourmet.Api.Services.Pdf;
@@ -10,8 +12,23 @@ namespace DailyGourmet.Api.Controllers;
 [ApiController]
 [Route("api/recipes")]
 [Authorize]
-public class RecipesController(RecipeHandler handler) : ControllerBase
+public class RecipesController(RecipeHandler handler, IImageHostingService imageHosting) : ControllerBase
 {
+    /// <summary>Uploads a recipe photo to imgbb and returns its public URL. Called before the recipe
+    /// itself is saved (also for new recipes); the form then sends the URL as ImageUrl.</summary>
+    [HttpPost("image")]
+    [Authorize(Roles = "TENANT_OWNER,TENANT_ADMIN")]
+    [RequestSizeLimit(10_000_000)]
+    public async Task<ActionResult<ApiResponse<RecipeImageUploadDto>>> UploadImage(IFormFile file, CancellationToken ct)
+    {
+        if (file is null || file.Length == 0) throw new ValidationException("Keine Datei übermittelt.");
+        if (!file.ContentType.StartsWith("image/", StringComparison.OrdinalIgnoreCase))
+            throw new ValidationException("Nur Bilddateien (JPG, PNG, WebP) können hochgeladen werden.");
+        await using var stream = file.OpenReadStream();
+        var upload = await imageHosting.UploadAsync(stream, file.FileName, ct);
+        return Ok(ApiResponse<RecipeImageUploadDto>.Ok(new RecipeImageUploadDto { Url = upload.Url }));
+    }
+
     [HttpGet]
     public async Task<ActionResult<ApiResponse<PagedResult<RecipeDto>>>> List(
         [FromQuery] string? search, [FromQuery] Guid? category, [FromQuery] bool? active,

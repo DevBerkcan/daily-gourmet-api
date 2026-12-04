@@ -100,6 +100,9 @@ public class Order : BaseEntity, ITenantScoped
     public OrderStatus Status { get; set; } = OrderStatus.DRAFT;
     public DateTime? SubmittedAt { get; set; }
     public DateTime DeadlineAtUtc { get; set; }
+    /// <summary>Set when the facility changes portions after it had already submitted — shown as
+    /// "Geändert" in the admin order list until the kitchen confirms or edits the order.</summary>
+    public DateTime? ChangedAfterSubmitAt { get; set; }
 
     public ICollection<OrderItem> Items { get; set; } = new List<OrderItem>();
 }
